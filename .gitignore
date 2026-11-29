@@ -3,4 +3,4 @@
 .env.*
 !.env.example
 database.json
-reports.json
+reports/reports.json
