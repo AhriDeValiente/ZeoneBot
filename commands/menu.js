@@ -1,8 +1,6 @@
 // commands/menu.js
-// Hasil merge: logger yang tadinya diimport default dari '../logger.js'
-// sekarang named import dari '../zeone.js'.
 import { cmdList, getMetrics, getUniqueCommandCount, logger } from '../zeone.js';
-import config from '../config.js';
+import config, { CATEGORIES, UNCATEGORIZED, getRole } from '../config.js';
 import { resolveContactName } from '../message.js';
 import fs from 'fs';
 import path from 'path';
@@ -30,7 +28,6 @@ function formatUptime(seconds) {
 }
 
 function formatDateShort(date) {
-    // Format tanggal angka semua: DD/MM/YYYY
     const dd = String(date.getDate()).padStart(2, '0');
     const mm = String(date.getMonth() + 1).padStart(2, '0');
     return `${dd}/${mm}/${date.getFullYear()}`;
@@ -40,34 +37,11 @@ function formatTime(date) {
     return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
-// ─── KATEGORI PERINTAH ─────────────────────────────────────────────
-// Setiap command dikelompokkan ke kategorinya masing-masing:
-//   main  : PUBLIC MENU → perintah publik, bisa dipakai siapa saja
-//   group : ADMIN GROUP → perintah manajemen grup (khusus di dalam grup)
-//   user  : USER MENU   → khusus user terdaftar yang menjalankan bot
-// Command baru cukup didaftarkan namanya di salah satu kategori di bawah,
-// atau beri properti `category: 'main' | 'group' | 'user'` di file command-nya.
-const CATEGORIES = {
-    main: {
-        title: 'PUBLIC MENU',
-        emoji: '🌐',
-        names: ['menu', 'sosmed', 'vn'],
-    },
-    group: {
-        title: 'ADMIN GROUP',
-        emoji: '👥',
-        names: ['antilink', 'demote', 'promote', 'groupsettings', 'welcome'],
-    },
-    user: {
-        title: 'USER MENU',
-        emoji: '🔐',
-        names: ['rejectcall'],
-    },
+const ROLE_META = {
+    owner: { label: 'Owner', emoji: '👑' },
+    user: { label: 'User', emoji: '👤' },
+    npc: { label: 'NPC', emoji: '🎭' },
 };
-
-// Command yang belum terdaftar di CATEGORIES dan tidak punya properti
-// `category` yang cocok tetap ditampilkan agar tidak hilang dari menu.
-const UNCATEGORIZED = { title: 'LAINNYA', emoji: '📦' };
 
 export default {
     name: 'menu',
@@ -75,7 +49,6 @@ export default {
     description: 'Tampilkan daftar perintah dan info bot',
     async run(ctx, args) {
         try {
-            // Detail command jika ada argumen
             if (args.length > 0) {
                 const target = args[0].toLowerCase();
                 let found = null;
@@ -103,11 +76,8 @@ export default {
             const uniqueCount = getUniqueCommandCount(cmdList);
             const ownerNumber = config.ownerNumber || '';
             const ownerJid = ownerNumber.includes('@') ? ownerNumber : `${ownerNumber}@s.whatsapp.net`;
-            // Status owner ditentukan di message.js (ctx.isOwner): nomor terdaftar
-            // di .env — owner tetap owner saat chat private dengan orang lain / di grup.
             const isOwner = ctx.isOwner || ctx.isSelf;
 
-            // ─── NAMA TAMPILAN DARI KONTAK WA ───
             let displayName;
             if (ctx.isSelf) {
                 displayName = await resolveContactName(ctx.sock, ownerJid);
@@ -115,9 +85,7 @@ export default {
                 displayName = await resolveContactName(ctx.sock, ctx.sender);
             }
 
-            // Fallback jika nama tidak valid (hanya angka/Unknown)
             if (!displayName || displayName === 'Unknown' || /^\d+$/.test(displayName)) {
-                // Coba gunakan ctx.pushName (berisi m.pushName dari WhatsApp) jika valid
                 if (ctx.pushName && ctx.pushName !== 'Unknown' && !/^\d+$/.test(ctx.pushName)) {
                     displayName = ctx.pushName;
                 } else {
@@ -125,19 +93,14 @@ export default {
                 }
             }
 
-            let userRole = 'User';
-            let roleEmoji = '👤';
-            if (isOwner) {
-                userRole = 'Owner';
-                roleEmoji = '👑';
-            }
+            const role = getRole(ctx);
+            const roleMeta = ROLE_META[role] || ROLE_META.npc;
 
             const greetEmoji =
                 greeting.includes('Pagi') ? '🌅' :
                 greeting.includes('Siang') ? '☀️' :
                 greeting.includes('Sore') ? '🌇' : '🌙';
 
-            // Bangun teks menu
             let txt = '';
             txt += `${greetEmoji} ${greeting}, *${displayName}*!\n`;
             txt += `Selamat datang di *${config.botName}*\n\n`;
@@ -153,12 +116,11 @@ export default {
 
             txt += `╭───「 *INFO USER* 」\n`;
             txt += `│ Nama    : *${displayName}*\n`;
-            txt += `│ Role    : *${roleEmoji} ${userRole}*\n`;
+            txt += `│ Role    : *${roleMeta.emoji} ${roleMeta.label}*\n`;
             txt += `│ Waktu   : *${timeStr} WIB*\n`;
             txt += `│ Tanggal : *${dateStr}*\n`;
             txt += `╰──────────\n\n`;
 
-            // Daftar perintah dikelompokkan per kategori (lihat CATEGORIES di atas)
             const unique = new Map();
             for (const cmd of cmdList.values()) {
                 if (!unique.has(cmd.name)) unique.set(cmd.name, cmd);
@@ -174,7 +136,6 @@ export default {
 
             const shown = new Set();
             for (const [key, cat] of Object.entries(CATEGORIES)) {
-                // 1) Nama yang didaftarkan eksplisit di cat.names — urutan dipertahankan
                 const cmds = [];
                 for (const name of cat.names) {
                     const cmd = unique.get(name);
@@ -183,7 +144,6 @@ export default {
                         shown.add(name);
                     }
                 }
-                // 2) Command dengan properti `category` yang cocok — urut alfabetis
                 const byProp = [];
                 for (const cmd of unique.values()) {
                     if (!shown.has(cmd.name) && String(cmd.category || '').toLowerCase() === key) {
@@ -195,7 +155,6 @@ export default {
                 renderCategory(cat.emoji, cat.title, cmds.concat(byProp));
             }
 
-            // Sisa command yang belum masuk kategori mana pun
             const rest = Array.from(unique.values())
                 .filter(cmd => !shown.has(cmd.name))
                 .sort((a, b) => a.name.localeCompare(b.name));
@@ -206,32 +165,27 @@ export default {
 
             const mentions = [ctx.sender, ownerJid].filter(Boolean);
 
-            // Kirim sebagai gambar + caption jika ada gambar
             const imagePath = path.join(process.cwd(), 'assets', 'images', 'zeone.jpg');
             let imageBuffer = null;
 
-            // FIX: Gunakan promises.readFile agar tidak memblokir event loop
             if (fs.existsSync(imagePath)) {
                 imageBuffer = await fs.promises.readFile(imagePath);
             }
 
-            // ─── KARTU KUTIPAN "WhatsApp ✔ • Status" (kontak resmi bercentang biru) ───
-            // Header "WhatsApp ✔ • Status" dirender oleh klien WhatsApp karena pesan menu
-            // ini mengutip pesan status dari JID resmi WhatsApp (0@s.whatsapp.net) yang
-            // berada di status@broadcast — bukan teks yang diketik manual.
+            // ─── KARTU KUTIPAN "WhatsApp ✔ • Status" (KONTAK RESMI WHATSAPP) ───
             const quotedCaption = `👤 Kontak: 誅 ${config.botName}`;
-            // Thumbnail kartu memakai gambar bot; dijaga agar tidak membengkakkan ukuran
-            // pesan (jpegThumbnail ikut terkirim di setiap menu).
             const THUMBNAIL_MAX_BYTES = 512 * 1024;
             const quotedThumb =
                 imageBuffer && imageBuffer.length <= THUMBNAIL_MAX_BYTES ? imageBuffer : null;
 
+            // Menggunakan 0@s.whatsapp.net agar memunculkan centang biru "WhatsApp ✔"
             const quotedKey = {
                 remoteJid: 'status@broadcast',
                 fromMe: false,
                 id: crypto.randomUUID(),
                 participant: '0@s.whatsapp.net'
             };
+            
             const quotedMessage = quotedThumb
                 ? {
                       imageMessage: {
@@ -241,6 +195,7 @@ export default {
                       }
                   }
                 : { conversation: quotedCaption };
+                
             const fakeVerifiedQuote = { key: quotedKey, message: quotedMessage };
 
             const verifiedContextInfo = {
@@ -267,8 +222,6 @@ export default {
                 );
             }
         } catch (err) {
-            // Error TIDAK ditampilkan di chat (private/grup) — diteruskan ke error
-            // handler supaya laporan penuh hanya dikirim ke nomor owner.
             logger.error('Error menu:', err);
             throw err;
         }

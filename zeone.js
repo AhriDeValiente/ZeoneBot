@@ -15,7 +15,7 @@ import path from "path";
 import chalk from "chalk";
 import chokidar from "chokidar";
 import pino from "pino";
-import config from "./config.js";
+import config, { getRole, canRun } from "./config.js";
 import { pathToFileURL, fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -442,6 +442,17 @@ export async function executeCommand(sock, m, ctx) {
         logger.error(chalk.red(`❌ Command "${cmdName}" ada di Map tapi nilainya undefined/null`));
         return;
     }
+
+    // ─── ROLE GATE (owner / user / npc) — otorisasi di config.js ───
+    // npc hanya bisa command publik (kategori main); user terdaftar + owner lebih luas.
+    const role = getRole(ctx);
+    if (!canRun(command, role)) {
+        logger.warn(chalk.yellow(`⛔ Role "${role}" ditolak: ${prefix}${cmdName} (${cleanJid(userId)})`));
+        const hint = role === 'npc' ? `\n💡 Ketik ${prefix}daftar untuk mendaftar sebagai user.` : '';
+        try { await ctx.reply(`🚫 Command *${prefix}${cmdName}* tidak tersedia untuk role *${role}*.${hint}`); } catch {}
+        return;
+    }
+
     const start = Date.now();
 
     if (concurrentCommands >= MAX_CONCURRENT) {

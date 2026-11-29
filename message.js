@@ -315,17 +315,60 @@ function _baseNum(jid) {
     return (jid?.split('@')[0] || '').split(':')[0];
 }
 
+// ── LID ↔ PN identity tracking ────────────────────────────────────────────
+// WhatsApp migrasi ke LID: di grup, participant bisa berupa @lid (bukan
+// nomor telepon). Owner yang terdaftar via nomor di .env jadi tidak match
+// tanpa mapping LID→PN. Cache ini dipelajari dari participantAlt/remoteJidAlt
+// dan dari sock.contacts pada setiap pesan yang lewat.
+const lidToPhoneCache = new Map();   // lidBase  → phoneBase
+const phoneToLidCache = new Map();   // phoneBase → lidBase (reserve untuk reverse lookup)
+
+function learnIdentityMapping(lidJid, phoneJid) {
+    if (!lidJid || !phoneJid) return;
+    const lidBase = _baseNum(lidJid);
+    const phoneBase = _baseNum(phoneJid);
+    if (!lidBase || !phoneBase || lidBase === phoneBase) return;
+    if (lidToPhoneCache.get(lidBase) === phoneBase) return;
+    lidToPhoneCache.set(lidBase, phoneBase);
+    phoneToLidCache.set(phoneBase, lidBase);
+    // Log khusus jika mapping ini milik owner — bantu debug startup
+    if (OWNER_JID && phoneBase === _baseNum(OWNER_JID)) {
+        logger.info(`📍 Owner identity mapped: LID ${lidBase} ↔ PN ${phoneBase}`);
+    }
+}
+
 function resolvePhoneJid(sock, jid) {
     if (!jid) return jid;
-    if (jid.endsWith('@s.whatsapp.net')) return `${_baseNum(jid)}@s.whatsapp.net`;
+    const base = _baseNum(jid);
+    if (!base) return jid;
+
+    if (jid.endsWith('@s.whatsapp.net')) return `${base}@s.whatsapp.net`;
     if (jid.endsWith('@g.us')) return jid;
-    if (jid.endsWith('@lid') && sock?.contacts) {
-        const lidBase = _baseNum(jid);
-        for (const [contactJid, contact] of Object.entries(sock.contacts)) {
-            if (!contactJid.endsWith('@s.whatsapp.net') || !contact?.lid) continue;
-            if (_baseNum(contact.lid) === lidBase) return `${_baseNum(contactJid)}@s.whatsapp.net`;
+
+    if (jid.endsWith('@lid')) {
+        // 1) Cache hasil pemelajaran dari pesan sebelumnya
+        const cached = lidToPhoneCache.get(base);
+        if (cached) return `${cached}@s.whatsapp.net`;
+
+        // 2) sock.contacts (kalau Baileys sudah fetch)
+        if (sock?.contacts) {
+            for (const [contactJid, contact] of Object.entries(sock.contacts)) {
+                if (!contactJid.endsWith('@s.whatsapp.net')) continue;
+                if (!contact?.lid) continue;
+                if (_baseNum(contact.lid) === base) {
+                    learnIdentityMapping(jid, contactJid);
+                    return contactJid;
+                }
+            }
+        }
+
+        // 3) Bot's own identity (kalau bot = owner dan jid = bot's LID)
+        const botLid = _baseNum(sock?.user?.lid || '');
+        if (botLid && botLid === base && sock?.user?.id) {
+            return sock.user.id;
         }
     }
+
     return jid;
 }
 
@@ -492,9 +535,47 @@ async function handleAntilink(sock, m, remoteJid, commandText, ctx) {
 
 const OWNER_JID = config.ownerNumber ? (config.ownerNumber.includes('@') ? config.ownerNumber : `${config.ownerNumber}@s.whatsapp.net`) : '';
 
-function isOwnerJid(jid) {
-    if (!OWNER_JID || !jid) return false;
-    return _baseNum(jid) === _baseNum(OWNER_JID);
+// ── isOwnerJid: deteksi owner di era LID ─────────────────────────────────
+// Periksa berlapis:
+//   1) nomor telepon langsung (PN match)
+//   2) bot = akun owner → LID bot setara LID owner
+//   3) cache LID→PN yang sudah dipelajari
+//   4) sock.contacts (kalau Baileys sudah resolve LID)
+function isOwnerJid(jid, sock = null, state = null) {
+    if (!jid) return false;
+    const base = _baseNum(jid);
+    if (!base) return false;
+
+    const ownerBase = _baseNum(OWNER_JID);
+    if (!ownerBase) return false;
+
+    // 1) Nomor telepon langsung match
+    if (base === ownerBase) return true;
+
+    // 2) Bot = akun owner → bot's LID adalah LID owner
+    const botPhone = _baseNum(sock?.user?.id || state?.botNumber || '');
+    const botLid = _baseNum(sock?.user?.lid || state?.botLid || '');
+    if (botPhone === ownerBase && botLid && base === botLid) return true;
+
+    // 3) Cache LID→PN (hasil learning dari participantAlt / remoteJidAlt)
+    if (jid.endsWith('@lid')) {
+        const cachedPhone = lidToPhoneCache.get(base);
+        if (cachedPhone && cachedPhone === ownerBase) return true;
+
+        // 4) sock.contacts lookup (sambil belajar mapping)
+        if (sock?.contacts) {
+            for (const [contactJid, contact] of Object.entries(sock.contacts)) {
+                if (!contactJid.endsWith('@s.whatsapp.net')) continue;
+                if (!contact?.lid) continue;
+                if (_baseNum(contact.lid) === base) {
+                    learnIdentityMapping(jid, contactJid);
+                    if (_baseNum(contactJid) === ownerBase) return true;
+                }
+            }
+        }
+    }
+
+    return false;
 }
 
 export async function handleIncomingMessages(sock, msg, state) {
@@ -514,11 +595,35 @@ export async function handleIncomingMessages(sock, msg, state) {
         const prefix = config.prefix;
         const isCommand = prefix.length > 0 && commandText.startsWith(prefix);
 
+        // ─── LID ↔ PN learning dari message key alternates ────────────────
+        // participantAlt / remoteJidAlt berisi identitas alternatif (PN jika
+        // jid utama LID, atau sebaliknya). Sumber paling murah & reliable.
+        if (m.key.participant && m.key.participantAlt) {
+            if (m.key.participant.endsWith('@lid') && m.key.participantAlt.endsWith('@s.whatsapp.net')) {
+                learnIdentityMapping(m.key.participant, m.key.participantAlt);
+            } else if (m.key.participant.endsWith('@s.whatsapp.net') && m.key.participantAlt.endsWith('@lid')) {
+                learnIdentityMapping(m.key.participantAlt, m.key.participant);
+            }
+        }
+        if (m.key.remoteJidAlt) {
+            if (remoteJid.endsWith('@lid') && m.key.remoteJidAlt.endsWith('@s.whatsapp.net')) {
+                learnIdentityMapping(remoteJid, m.key.remoteJidAlt);
+            } else if (remoteJid.endsWith('@s.whatsapp.net') && m.key.remoteJidAlt.endsWith('@lid')) {
+                learnIdentityMapping(m.key.remoteJidAlt, remoteJid);
+            }
+        }
+
         if (!state.isReady && !selfChat) continue;
 
-        const botIsOwnerAccount = isOwnerJid(state.botNumber) || isOwnerJid(state.botLid);
+        // ─── DETEKSI OWNER (LID-aware) ────────────────────────────────────
+        const botPhone = _baseNum(sock?.user?.id || state?.botNumber || '');
+        const ownerBase = _baseNum(OWNER_JID);
+        const botIsOwnerAccount = !!(botPhone && ownerBase && botPhone === ownerBase);
         const rawSenderJid = m.key.participant || remoteJid;
-        const isOwner = selfChat || (fromMe && botIsOwnerAccount) || isOwnerJid(rawSenderJid) || isOwnerJid(resolvePhoneJid(sock, rawSenderJid));
+        const isOwner = selfChat
+            || (fromMe && botIsOwnerAccount)
+            || isOwnerJid(rawSenderJid, sock, state);
+
         const senderJid = (selfChat || (fromMe && botIsOwnerAccount)) && OWNER_JID ? OWNER_JID : rawSenderJid;
 
         const resolvedName = await resolveContactName(sock, senderJid);
