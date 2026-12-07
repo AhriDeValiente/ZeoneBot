@@ -215,6 +215,6 @@ Disebabkan oleh module cache dari fitur Hot-Reload ESM. Lakukan restart bot seca
 
 - **Author**: Ahri De Valiente
 - **Lisensi**: MIT
-- **Core Engine**: `@whiskeysockets/baileys` (Commit Pin: `9bc4edcf85578ce2e1cc8f151d2d69064d08c94e`)
+- **Core Engine**: `@whiskeysockets/baileys`
 
 Dibangun dengan pendekatan *First-Principles Engineering* untuk performa dan stabilitas maksimal.
