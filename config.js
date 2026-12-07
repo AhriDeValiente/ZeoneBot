@@ -1,11 +1,7 @@
 // config.js — Konfigurasi bot + Sistem role (OWNER / USER / NPC)
-// Role system sebelumnya di roles.js, sekarang digabung di sini untuk
-// menyederhanakan import graph (config tidak mengimport modul bot lain,
-// sehingga aman dipakai sebagai single source of truth).
-
 import dotenv from 'dotenv';
 import path from 'path';
-import fs from 'fs';
+import fsSync from 'fs';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -20,6 +16,15 @@ if (missing.length > 0) {
     process.exit(1);
 }
 
+const MIN_KEY_LENGTH = 32;
+for (const k of ['DB_ENCRYPTION_KEY', 'REPORT_ENCRYPTION_KEY']) {
+    const val = (process.env[k] || '').trim();
+    if (val.length < MIN_KEY_LENGTH) {
+        console.error(`❌ ${k} minimal ${MIN_KEY_LENGTH} karakter (saat ini ${val.length}). Generate dengan: openssl rand -hex 32`);
+        process.exit(1);
+    }
+}
+
 const config = {
     debugMode: process.env.DEBUG_MODE === 'true' || false,
     botNumber: (process.env.BOT_NUMBER || '').trim(),
@@ -31,7 +36,6 @@ const config = {
     multiprefix: process.env.MULTIPREFIX === 'true' || false,
     maxCircuitFailures: parseInt(process.env.MAX_CIRCUIT_FAILURES) || 5,
     circuitResetMs: parseInt(process.env.CIRCUIT_RESET_MS) || 20000,
-    rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW) || 1000,
     rateLimitMaxRequests: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 5,
     rateLimitWindowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 10000,
     commandTimeout: parseInt(process.env.COMMAND_TIMEOUT) || 100000,
@@ -49,29 +53,13 @@ export default config;
 
 // ═════════════════════════════════════════════════════════════════════════════
 // ROLES SYSTEM — OWNER / USER / NPC + peta kategori command
-// (sebelumnya di roles.js; digabung agar config.js jadi sumber tunggal)
-//
-// Role berlaku di SEMUA jenis chat: private, group, dan self mode.
-//   owner : nomor owner di .env (config.ownerNumber) atau self mode
-//   user  : user terdaftar — database/registered.json (override via ROLES_DB_PATH)
-//   npc   : sisanya — hanya command kategori `main`
-//
-// Role gate dipasang di executeCommand() zeone.js. Override per-command
-// opsional: beri properti `roles: ['owner', 'user']` di file command;
-// jika ada, ini menimpa default kategori.
 // ═════════════════════════════════════════════════════════════════════════════
 
-// Satu sumber untuk menu (tampilan) & role gate (otorisasi).
-//   main  : PUBLIC MENU → siapa saja
-//   group : ADMIN GROUP → owner + user (cek admin grup tetap di command)
-//   user  : USER MENU   → owner + user
-// Command baru cukup didaftarkan di salah satu kategori di bawah, atau beri
-// properti `category: 'main' | 'group' | 'user'` di file command-nya.
 export const CATEGORIES = {
     main: {
         title: 'PUBLIC MENU',
         emoji: '🌐',
-        names: ['menu', 'sosmed', 'vn', 'daftar'],
+        names: ['menu', 'sosmed', 'vn', 'daftar', 'statusbot'],
     },
     group: {
         title: 'ADMIN GROUP',
@@ -83,11 +71,13 @@ export const CATEGORIES = {
         emoji: '🔐',
         names: ['rejectcall'],
     },
+    owner: {
+        title: 'OWNER MENU',
+        emoji: '👑',
+        names: ['getreports'],
+    },
 };
 
-// Command yang belum terdaftar di CATEGORIES dan tidak punya `category`
-// tetap tampil di menu (box LAINNYA), tapi hanya owner yang bisa menjalankan
-// (fail-closed — aman untuk command yang statusnya belum jelas).
 export const UNCATEGORIZED = { title: 'LAINNYA', emoji: '📦' };
 
 export const ROLE_OWNER = 'owner';
@@ -95,40 +85,62 @@ export const ROLE_USER = 'user';
 export const ROLE_NPC = 'npc';
 
 export const ROLE_ACCESS = {
-    owner: [ROLE_OWNER, 'main', 'group', 'user'],
+    owner: [ROLE_OWNER, 'main', 'group', 'user', 'owner'],
     user: ['main', 'group', 'user'],
     npc: ['main'],
 };
 
-// Lokasi penyimpanan user terdaftar (bisa dioverride via env ROLES_DB_PATH)
-const DB_PATH = process.env.ROLES_DB_PATH || path.join(process.cwd(), 'database', 'registered.json');
+// T9 FIX: pakai __dirname (bukan process.cwd()) supaya path konsisten
+// dengan .env, reports/, session/, sent-cache.json, dll. Pemanggilan dari
+// cwd lain (pm2/systemd/cron) tidak akan membuat DB kosong.
+const DB_PATH = process.env.ROLES_DB_PATH || path.join(__dirname, 'database', 'registered.json');
 
-// Normalisasi JID → nomor murni ("628xx:12@s.whatsapp.net" → "628xx")
 function normalizeJid(jid) {
     return String(jid || '').split('@')[0].split(':')[0];
 }
 
 function getOwnerNumbers() {
     const raw = config.ownerNumber;
-    const list = Array.isArray(raw) ? raw : [raw];
-    return list.filter(Boolean).map(n => normalizeJid(n));
+    if (!raw) return [];
+    return [normalizeJid(raw)];
 }
+
+let rolesCache = { entries: null, mtimeMs: -1, size: -1, corrupt: false };
 
 function readDb() {
     try {
-        const arr = JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
-        return Array.isArray(arr) ? arr.filter(e => e && typeof e.jid === 'string') : [];
+        const st = fsSync.statSync(DB_PATH);
+        if (rolesCache.entries && st.mtimeMs === rolesCache.mtimeMs && st.size === rolesCache.size) {
+            return rolesCache.entries;
+        }
+        const arr = JSON.parse(fsSync.readFileSync(DB_PATH, 'utf8'));
+        const entries = Array.isArray(arr) ? arr.filter(e => e && typeof e.jid === 'string') : [];
+        rolesCache = { entries, mtimeMs: st.mtimeMs, size: st.size, corrupt: false };
+        return entries;
     } catch (err) {
-        // File belum ada = belum ada yang daftar; file rusak TIDAK boleh
-        // ditelan diam-diam (biar ketahuan, bukan semua user jadi npc).
-        if (err.code !== 'ENOENT') throw err;
+        if (err.code === 'ENOENT') {
+            rolesCache = { entries: [], mtimeMs: -1, size: -1, corrupt: false };
+            return [];
+        }
+        if (!rolesCache.corrupt) {
+            console.warn(`⚠️ [ROLES] registered.json tidak bisa dibaca (${err.message}) — user sementara dianggap NPC sampai file diperbaiki.`);
+        }
+        let st = null;
+        try { st = fsSync.statSync(DB_PATH); } catch {}
+        rolesCache = { entries: [], mtimeMs: st?.mtimeMs ?? -1, size: st?.size ?? -1, corrupt: true };
         return [];
     }
 }
 
 function writeDb(entries) {
-    fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-    fs.writeFileSync(DB_PATH, JSON.stringify(entries, null, 2) + '\n');
+    readDb();
+    if (rolesCache.corrupt) {
+        throw new Error('registered.json sedang corrupt — perbaiki file sebelum mendaftarkan user baru.');
+    }
+    fsSync.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+    fsSync.writeFileSync(DB_PATH, JSON.stringify(entries, null, 2) + '\n');
+    const st = fsSync.statSync(DB_PATH);
+    rolesCache = { entries, mtimeMs: st.mtimeMs, size: st.size, corrupt: false };
 }
 
 export function isRegisteredUser(jid) {
@@ -160,7 +172,6 @@ export function unregisterUser(jid) {
     return true;
 }
 
-// Deteksi role — sinkron, aman dipanggil di dispatcher untuk tiap pesan.
 export function getRole(ctx) {
     if (ctx?.isSelf) return ROLE_OWNER;
     if (ctx?.isOwner) return ROLE_OWNER;
@@ -171,7 +182,6 @@ export function getRole(ctx) {
     return ROLE_NPC;
 }
 
-// Apakah `role` boleh menjalankan `cmd`?
 export function canRun(cmd, role) {
     if (role === ROLE_OWNER) return true;
     const override = Array.isArray(cmd?.roles)
@@ -179,13 +189,10 @@ export function canRun(cmd, role) {
         : null;
     if (override && override.length) return override.includes(role);
     const allowed = ROLE_ACCESS[role] || [];
-    // 1) Kategori eksplisit di file command
     const cat = String(cmd?.category || '').toLowerCase();
     if (cat) return allowed.includes(cat);
-    // 2) Fallback: nama command terdaftar di CATEGORIES
     for (const [key, catDef] of Object.entries(CATEGORIES)) {
-        if (catDef.names?.includes(cmd?.name)) return allowed.includes(key);
+        if (catDef.names?.includes(String(cmd?.name || '').toLowerCase())) return allowed.includes(key);
     }
-    // 3) Tidak terdaftar di mana pun → hanya owner (fail-closed)
     return false;
 }

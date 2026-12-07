@@ -1,13 +1,29 @@
-// commands/menu.js
+// commands/menu.js — URL ONLY (tanpa fetch manual, langsung serahkan ke Baileys)
 import { cmdList, getMetrics, getUniqueCommandCount, logger } from '../zeone.js';
-import config, { CATEGORIES, UNCATEGORIZED, getRole } from '../config.js';
+import config, { CATEGORIES, UNCATEGORIZED, ROLE_OWNER, getRole } from '../config.js';
 import { resolveContactName } from '../message.js';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 
-function getTimeGreeting() {
-    const hour = new Date().getHours();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DISPLAY_TZ = 'Asia/Jakarta';
+const TZ_LABEL = 'WIB';
+
+let BOT_VERSION = '3.0.0';
+try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    if (typeof pkg.version === 'string' && pkg.version) BOT_VERSION = pkg.version;
+} catch {}
+
+const hourFormatter = new Intl.DateTimeFormat('en-GB', { timeZone: DISPLAY_TZ, hour: '2-digit', hourCycle: 'h23' });
+const timeFormatter = new Intl.DateTimeFormat('en-GB', { timeZone: DISPLAY_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const dateFormatter = new Intl.DateTimeFormat('en-GB', { timeZone: DISPLAY_TZ, day: '2-digit', month: '2-digit', year: 'numeric' });
+
+function getTimeGreeting(date) {
+    const parsed = Number.parseInt(hourFormatter.format(date), 10);
+    const hour = Number.isNaN(parsed) ? date.getHours() : parsed;
     if (hour < 11) return 'Selamat Pagi';
     if (hour < 15) return 'Selamat Siang';
     if (hour < 18) return 'Selamat Sore';
@@ -27,21 +43,28 @@ function formatUptime(seconds) {
     return parts.join(' ');
 }
 
-function formatDateShort(date) {
-    const dd = String(date.getDate()).padStart(2, '0');
-    const mm = String(date.getMonth() + 1).padStart(2, '0');
-    return `${dd}/${mm}/${date.getFullYear()}`;
-}
-
-function formatTime(date) {
-    return date.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', hour12: false });
-}
-
 const ROLE_META = {
     owner: { label: 'Owner', emoji: '👑' },
     user: { label: 'User', emoji: '👤' },
     npc: { label: 'NPC', emoji: '🎭' },
 };
+
+const OWNER_ONLY_NAMES = new Set((CATEGORIES[ROLE_OWNER]?.names || []).map(n => String(n).toLowerCase()));
+
+function isOwnerOnly(cmd, canonicalName) {
+    return String(cmd?.category || '').toLowerCase() === ROLE_OWNER
+        || OWNER_ONLY_NAMES.has(String(canonicalName || '').toLowerCase());
+}
+
+function collectUniqueCommands() {
+    const firstKey = new Map();
+    for (const [key, cmd] of cmdList) {
+        if (!firstKey.has(cmd)) firstKey.set(cmd, key);
+    }
+    const unique = new Map();
+    for (const [cmd, name] of firstKey) unique.set(name, cmd);
+    return unique;
+}
 
 export default {
     name: 'menu',
@@ -49,42 +72,42 @@ export default {
     description: 'Tampilkan daftar perintah dan info bot',
     async run(ctx, args) {
         try {
+            const role = getRole(ctx);
+            const prefix = config.prefix || '!';
+            const unique = collectUniqueCommands();
+
             if (args.length > 0) {
                 const target = args[0].toLowerCase();
-                let found = null;
-                for (const cmd of cmdList.values()) {
-                    if (cmd.name === target || (cmd.alias && cmd.alias.includes(target))) {
-                        found = cmd;
-                        break;
+                const found = cmdList.get(target) || null;
+                let canonical = target;
+                if (found) {
+                    for (const [name, cmd] of unique) {
+                        if (cmd === found) { canonical = name; break; }
                     }
                 }
-                if (found) {
-                    let text = `📋 *Detail: ${config.prefix}${found.name}*\n📚 ${found.description || 'Tidak ada deskripsi'}`;
-                    if (found.alias?.length) text += `\n🔗 Alias: ${found.alias.map(a => config.prefix + a).join(', ')}`;
+                if (found && !(isOwnerOnly(found, canonical) && role !== ROLE_OWNER)) {
+                    let text = `📋 *Detail: ${prefix}${canonical}*\n📚 ${found.description || 'Tidak ada deskripsi'}`;
+                    const aliases = (Array.isArray(found.alias) ? found.alias : []).filter(a => String(a).toLowerCase() !== canonical);
+                    if (aliases.length) text += `\n🔗 Alias: ${aliases.map(a => prefix + a).join(', ')}`;
                     return ctx.reply(text);
                 }
                 return ctx.reply(`❌ Perintah "${args[0]}" tidak ditemukan.`);
             }
 
-            const prefix = config.prefix || '!';
             const now = new Date();
-            const greeting = getTimeGreeting();
-            const timeStr = formatTime(now);
-            const dateStr = formatDateShort(now);
+            const greeting = getTimeGreeting(now);
+            const timeStr = timeFormatter.format(now);
+            const dateStr = dateFormatter.format(now);
             const metrics = getMetrics();
             const uptimeFormatted = formatUptime(metrics.uptime);
             const uniqueCount = getUniqueCommandCount(cmdList);
-            const ownerNumber = config.ownerNumber || '';
-            const ownerJid = ownerNumber.includes('@') ? ownerNumber : `${ownerNumber}@s.whatsapp.net`;
+
+            const rawOwner = String(config.ownerNumber || '').trim();
+            const ownerDigits = rawOwner.replace(/\D/g, '');
+            const ownerJid = rawOwner.includes('@') ? rawOwner : (ownerDigits ? `${ownerDigits}@s.whatsapp.net` : '');
             const isOwner = ctx.isOwner || ctx.isSelf;
 
-            let displayName;
-            if (ctx.isSelf) {
-                displayName = await resolveContactName(ctx.sock, ownerJid);
-            } else {
-                displayName = await resolveContactName(ctx.sock, ctx.sender);
-            }
-
+            let displayName = await resolveContactName(ctx.sock, ctx.isSelf && ownerJid ? ownerJid : ctx.sender);
             if (!displayName || displayName === 'Unknown' || /^\d+$/.test(displayName)) {
                 if (ctx.pushName && ctx.pushName !== 'Unknown' && !/^\d+$/.test(ctx.pushName)) {
                     displayName = ctx.pushName;
@@ -93,9 +116,7 @@ export default {
                 }
             }
 
-            const role = getRole(ctx);
             const roleMeta = ROLE_META[role] || ROLE_META.npc;
-
             const greetEmoji =
                 greeting.includes('Pagi') ? '🌅' :
                 greeting.includes('Siang') ? '☀️' :
@@ -107,7 +128,7 @@ export default {
 
             txt += `╭───「 *INFO BOT* 」\n`;
             txt += `│ Nama    : *${config.botName}*\n`;
-            txt += `│ Versi   : *v3.0.0*\n`;
+            txt += `│ Versi   : *v${BOT_VERSION}*\n`;
             txt += `│ Mode    : *${config.publicMode ? 'PUBLIC' : 'SELF'}*\n`;
             txt += `│ Prefix  : *[ ${prefix} ]*\n`;
             txt += `│ Uptime  : *${uptimeFormatted}*\n`;
@@ -117,112 +138,71 @@ export default {
             txt += `╭───「 *INFO USER* 」\n`;
             txt += `│ Nama    : *${displayName}*\n`;
             txt += `│ Role    : *${roleMeta.emoji} ${roleMeta.label}*\n`;
-            txt += `│ Waktu   : *${timeStr} WIB*\n`;
+            txt += `│ Waktu   : *${timeStr} ${TZ_LABEL}*\n`;
             txt += `│ Tanggal : *${dateStr}*\n`;
             txt += `╰──────────\n\n`;
 
-            const unique = new Map();
-            for (const cmd of cmdList.values()) {
-                if (!unique.has(cmd.name)) unique.set(cmd.name, cmd);
-            }
-
-            const renderCategory = (emoji, title, cmds) => {
-                if (!cmds.length) return;
-                const cmdLines = cmds.map(cmd => `│ ${prefix}${cmd.name}`).join('\n');
+            const renderCategory = (emoji, title, names) => {
+                if (!names.length) return;
                 txt += `╭───「 ${emoji} *${title}* 」\n`;
-                txt += `${cmdLines}\n`;
+                txt += `${names.map(n => `│ ${prefix}${n}`).join('\n')}\n`;
                 txt += `╰──────────\n\n`;
             };
 
             const shown = new Set();
             for (const [key, cat] of Object.entries(CATEGORIES)) {
-                const cmds = [];
-                for (const name of cat.names) {
-                    const cmd = unique.get(name);
-                    if (cmd && !shown.has(name)) {
-                        cmds.push(cmd);
-                        shown.add(name);
-                    }
+                const names = [];
+                for (const raw of cat.names) {
+                    const name = String(raw).toLowerCase();
+                    if (unique.has(name) && !shown.has(name)) { names.push(name); shown.add(name); }
                 }
                 const byProp = [];
-                for (const cmd of unique.values()) {
-                    if (!shown.has(cmd.name) && String(cmd.category || '').toLowerCase() === key) {
-                        byProp.push(cmd);
-                        shown.add(cmd.name);
+                for (const [name, cmd] of unique) {
+                    if (!shown.has(name) && String(cmd.category || '').toLowerCase() === key) {
+                        byProp.push(name); shown.add(name);
                     }
                 }
-                byProp.sort((a, b) => a.name.localeCompare(b.name));
-                renderCategory(cat.emoji, cat.title, cmds.concat(byProp));
+                byProp.sort();
+                if (key === ROLE_OWNER && role !== ROLE_OWNER) continue;
+                renderCategory(cat.emoji, cat.title, names.concat(byProp));
             }
 
-            const rest = Array.from(unique.values())
-                .filter(cmd => !shown.has(cmd.name))
-                .sort((a, b) => a.name.localeCompare(b.name));
-            renderCategory(UNCATEGORIZED.emoji, UNCATEGORIZED.title, rest);
+            renderCategory(UNCATEGORIZED.emoji, UNCATEGORIZED.title, [...unique.keys()].filter(n => !shown.has(n)).sort());
 
             txt += `© *${config.botName}* | ${now.getFullYear()}\n`;
             txt += `Dev: Ahri De Valiente`;
 
-            const mentions = [ctx.sender, ownerJid].filter(Boolean);
-
-            const imagePath = path.join(process.cwd(), 'assets', 'images', 'zeone.jpg');
-            let imageBuffer = null;
-
-            if (fs.existsSync(imagePath)) {
-                imageBuffer = await fs.promises.readFile(imagePath);
-            }
-
-            // ─── KARTU KUTIPAN "WhatsApp ✔ • Status" (KONTAK RESMI WHATSAPP) ───
-            const quotedCaption = `👤 Kontak: 誅 ${config.botName}`;
-            const THUMBNAIL_MAX_BYTES = 512 * 1024;
-            const quotedThumb =
-                imageBuffer && imageBuffer.length <= THUMBNAIL_MAX_BYTES ? imageBuffer : null;
-
-            // Menggunakan 0@s.whatsapp.net agar memunculkan centang biru "WhatsApp ✔"
             const quotedKey = {
-                remoteJid: 'status@broadcast',
-                fromMe: false,
-                id: crypto.randomUUID(),
-                participant: '0@s.whatsapp.net'
+                remoteJid: 'status@broadcast', fromMe: false,
+                id: crypto.randomUUID(), participant: '0@s.whatsapp.net'
             };
-            
-            const quotedMessage = quotedThumb
-                ? {
-                      imageMessage: {
-                          mimetype: 'image/jpeg',
-                          caption: quotedCaption,
-                          jpegThumbnail: quotedThumb
-                      }
-                  }
-                : { conversation: quotedCaption };
-                
+            const quotedMessage = { conversation: `👤 Kontak: 誅 ${config.botName}` };
             const fakeVerifiedQuote = { key: quotedKey, message: quotedMessage };
-
             const verifiedContextInfo = {
-                stanzaId: quotedKey.id,
-                participant: quotedKey.participant,
-                quotedMessage,
-                remoteJid: quotedKey.remoteJid
+                stanzaId: quotedKey.id, participant: quotedKey.participant,
+                quotedMessage, remoteJid: quotedKey.remoteJid
             };
+            const sendOptions = { quoted: fakeVerifiedQuote };
 
-            if (imageBuffer) {
-                await ctx.sendMessage(
-                    { image: imageBuffer, caption: txt, contextInfo: verifiedContextInfo },
-                    { mentions, quoted: fakeVerifiedQuote }
-                );
-            } else if (config.botImageUrl) {
-                await ctx.sendMessage(
+            // ─── Kirim: URL → Baileys → (fallback) teks ───
+            // Sama persis kayak menu(1).js: serahkan URL ke Baileys, jangan
+            // fetch manual. Baileys pakai axios yang timeout-nya panjang &
+            // bisa handle i.ibb.co yang lambat dari fetch Node.
+            if (config.botImageUrl) {
+                logger.info(`[menu] Kirim via URL Baileys: ${config.botImageUrl}`);
+                const sent = await ctx.sendMessage(
                     { image: { url: config.botImageUrl }, caption: txt, contextInfo: verifiedContextInfo },
-                    { mentions, quoted: fakeVerifiedQuote }
+                    sendOptions
                 );
+                if (sent) return;
+                logger.warn('[menu] Baileys gagal ambil URL — fallback teks.');
             } else {
-                await ctx.sendMessage(
-                    { text: txt, contextInfo: verifiedContextInfo },
-                    { mentions, quoted: fakeVerifiedQuote }
-                );
+                logger.warn('[menu] BOT_IMAGE_URL kosong — fallback teks.');
             }
+
+            await ctx.sendMessage({ text: txt, contextInfo: verifiedContextInfo }, sendOptions);
         } catch (err) {
-            logger.error('Error menu:', err);
+            logger.error(`Error menu: ${err?.stack || err}`);
             throw err;
         }
     }

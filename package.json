@@ -2,7 +2,7 @@
     "name": "zeonebot",
     "version": "3.0.0",
     "type": "module",
-    "main": "index.js",
+    "main": "start.js",
     "scripts": {
         "start": "node start.js",
         "dev": "NODE_ENV=development nodemon start.js"
@@ -11,13 +11,15 @@
     "author": "Ahri De Valiente",
     "license": "MIT",
     "description": "zeonebot intelegent",
+    "engines": {
+        "node": ">=20"
+    },
     "devDependencies": {
         "nodemon": "^3.1.10"
     },
     "dependencies": {
         "@google/genai": "^1.50.1",
-        "@heyputer/puter.js": "^2.2.15",
-        "@whiskeysockets/baileys": "7.0.0-rc14",
+        "@whiskeysockets/baileys": "github:WhiskeySockets/Baileys#9bc4edcf85578ce2e1cc8f151d2d69064d08c94e",
         "chalk": "^5.6.2",
         "chokidar": "^4.0.3",
         "dotenv": "^17.4.2",

@@ -3,4 +3,5 @@
 .env.*
 !.env.example
 database.json
+sent-cache.json
 reports/reports.json

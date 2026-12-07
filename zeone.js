@@ -1,21 +1,11 @@
 // zeone.js – Command Handler + Core Shared (hasil merge)
-// Gabungan dari 3 file lama:
-//   SECTION 1: Utilities       — dari utils.js  (fungsi bantu)
-//   SECTION 2: Logger          — dari logger.js (pino + noise filter stdout/stderr)
-//   SECTION 3: Command Handler — dari zeone.js lama (loader, executor, priority queue, rate limit)
-//
-// Catatan merge: utils & logger ditaruh di file ini karena zeone.js tidak
-// mengimport file bot lain, sehingga start.js / message.js / database.js bisa
-// mengimport dari sini tanpa circular dependency.
-// reportCommand / reportError diimport dinamis dari ./message.js (hasil
-// penggabungan reportManager.js + errorCollector.js ke message.js).
-
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import chalk from "chalk";
 import chokidar from "chokidar";
 import pino from "pino";
-import config, { getRole, canRun } from "./config.js";
+import config, { getRole, canRun, ROLE_OWNER } from "./config.js";
 import { pathToFileURL, fileURLToPath } from "url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -23,7 +13,75 @@ const __dirname = path.dirname(__filename);
 const COMMANDS_DIR = path.join(__dirname, "commands");
 
 // ═════════════════════════════════════════════════════════════════════════════
-// SECTION 1: UTILITIES — fungsi bantu (dari utils.js)
+// SECTION 0: SHARED CRYPTO + STATE
+// ═════════════════════════════════════════════════════════════════════════════
+
+export const PBKDF2_ITERATIONS = 100000;
+export const KEY_LENGTH = 32;
+export const SALT_LENGTH = 64;
+export const IV_LENGTH = 16;
+export const AUTH_TAG_LENGTH = 16;
+
+export function deriveKeyPbkdf2(password, salt) {
+    return crypto.pbkdf2Sync(String(password), salt, PBKDF2_ITERATIONS, KEY_LENGTH, 'sha512');
+}
+
+export function encryptPbkdf2(text, keyStr) {
+    const iv = crypto.randomBytes(IV_LENGTH);
+    const salt = crypto.randomBytes(SALT_LENGTH);
+    const cipher = crypto.createCipheriv('aes-256-gcm', deriveKeyPbkdf2(keyStr, salt), iv);
+    const data = Buffer.concat([cipher.update(String(text), 'utf8'), cipher.final()]);
+    return Buffer.concat([salt, iv, cipher.getAuthTag(), data]).toString('base64');
+}
+
+export function decryptPbkdf2(encryptedData, keyStr) {
+    const buffer = Buffer.from(String(encryptedData), 'base64');
+    const salt = buffer.subarray(0, SALT_LENGTH);
+    const iv = buffer.subarray(SALT_LENGTH, SALT_LENGTH + IV_LENGTH);
+    const authTag = buffer.subarray(SALT_LENGTH + IV_LENGTH, SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', deriveKeyPbkdf2(keyStr, salt), iv, { authTagLength: AUTH_TAG_LENGTH });
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([
+        decipher.update(buffer.subarray(SALT_LENGTH + IV_LENGTH + AUTH_TAG_LENGTH)),
+        decipher.final()
+    ]).toString('utf8');
+}
+
+// T4 FIX: pakai function biasa (bukan arrow) supaya `this` = holder object.
+// Buffer.prototype.toJSON dipanggil SEBELUM replacer, jadi `v` sudah jadi
+// {type:"Buffer",data:[...]} — yang asli harus dibaca dari `this[k]`.
+export function BIN_REPLACER(k, v) {
+    const raw = this?.[k];
+    return raw instanceof Uint8Array ? { __bin: Buffer.from(raw).toString('base64') } : v;
+}
+
+// Kompatibel dengan file lama yang sudah terlanjur tersimpan sebagai
+// {type:"Buffer",data:[...]} — bisa dipulihkan saat dibaca ulang.
+export function BIN_REVIVER(_k, v) {
+    if (v && typeof v === 'object') {
+        const keys = Object.keys(v);
+        if (typeof v.__bin === 'string' && keys.length === 1) return Buffer.from(v.__bin, 'base64');
+        if (v.type === 'Buffer' && Array.isArray(v.data) && keys.length === 2) return Buffer.from(v.data);
+    }
+    return v;
+}
+
+export const botState = {
+    sock: null,
+    saveCreds: null,
+    get cmdList() { return cmdList; },
+    set cmdList(val) { setCmdList(val); },
+    skipOldMessages: false,
+    safeSyncReady: false,
+    botNumber: config.botNumber || '',
+    botLid: '',
+    isConnected: false,
+    isReady: false,
+    startTime: Date.now(),
+};
+
+// ═════════════════════════════════════════════════════════════════════════════
+// SECTION 1: UTILITIES
 // ═════════════════════════════════════════════════════════════════════════════
 
 export function formatFileSize(bytes) {
@@ -53,7 +111,7 @@ export function extractMessageText(m) {
     if (!m?.message) return "";
     const msg = m.message;
 
-    let inner =
+    const inner =
         msg.ephemeralMessage?.message ||
         msg.documentWithCaptionMessage?.message ||
         msg.viewOnceMessageV2?.message ||
@@ -61,7 +119,7 @@ export function extractMessageText(m) {
         msg.viewOnceMessage?.message ||
         msg;
 
-    let text =
+    const text =
         inner.conversation ||
         inner.extendedTextMessage?.text ||
         inner.imageMessage?.caption ||
@@ -81,17 +139,18 @@ export function extractMessageText(m) {
     return "";
 }
 
+// T3 FIX: messageContextInfo & senderKeyDistributionMessage bukan konten
+// pesan (Baileys juga mengabaikannya di getContentType). Versi lama ambil
+// Object.keys()[0] sehingga kunci metadata bisa "menutupi" tipe asli.
+const NON_CONTENT_KEYS = new Set(["messageContextInfo", "senderKeyDistributionMessage"]);
+
 export function getMessageType(m) {
     if (!m?.message) return "unknown";
-    return Object.keys(m.message)[0] || "unknown";
+    return Object.keys(m.message).find(k => !NON_CONTENT_KEYS.has(k)) || "unknown";
 }
 
 export function isSelfChat(remoteJid, fromMe, botNumber, botLid) {
     if (!fromMe) return false;
-    // Bandingkan nomor TANPA suffix device di KEDUA sisi: botNumber bisa saja
-    // masih memakai bentuk sock.user.id ("62xxx:10") sementara remoteJid chat
-    // tidak pernah ber-suffix — tanpa strip, self chat bentuk nomor tidak
-    // pernah match dan command self-only gagal "hanya untuk self chat".
     const remoteNumber = remoteJid.split('@')[0].split(':')[0];
     if (remoteNumber === (botNumber?.split(':')[0] || '')) return true;
     if (remoteJid.endsWith('@lid') && botLid) {
@@ -124,30 +183,23 @@ export function redactPhone(text) {
     return String(text).replace(/(\d{4})\d{4,}(\d{4})/g, '$1****$2');
 }
 
-export async function retryAsync(fn, maxAttempts = 3, baseDelayMs = 500) {
-    let lastErr;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-            return await fn();
-        } catch (err) {
-            lastErr = err;
-            if (attempt < maxAttempts) {
-                const delay = baseDelayMs * Math.pow(2, attempt - 1);
-                await new Promise(r => setTimeout(r, delay));
-            }
-        }
-    }
-    throw lastErr;
-}
-
 export function isValidWhatsAppNumber(number) {
     if (!number) return false;
     const clean = number.replace(/\D/g, '');
     return clean.length >= 10 && clean.length <= 15;
 }
 
+export function toMillis(messageTimestamp) {
+    if (!messageTimestamp) return 0;
+    if (typeof messageTimestamp === 'number') return messageTimestamp * 1000;
+    if (typeof messageTimestamp === 'string') return (parseInt(messageTimestamp, 10) || 0) * 1000;
+    if (typeof messageTimestamp.toNumber === 'function') return messageTimestamp.toNumber() * 1000;
+    const n = Number(messageTimestamp);
+    return Number.isFinite(n) ? n * 1000 : 0;
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
-// SECTION 2: LOGGER — pino + noise filter, tanpa blokir {} (dari logger.js)
+// SECTION 2: LOGGER
 // ═════════════════════════════════════════════════════════════════════════════
 
 const NOISE_PATTERNS = [
@@ -167,32 +219,6 @@ const NOISE_PATTERNS = [
     /WebSocket closed/, /reconnecting in/, /Connection lost/, /socket error/,
     /Baileys version/, /starting web/, /using websocket/,
 ];
-
-const shouldSuppress = (chunk) => {
-    if (!chunk) return false;
-    const text = typeof chunk === 'string' ? chunk : chunk.toString?.() || '';
-    if (!text) return false;
-    if (text.includes('[COMMAND]') || text.includes('✅') || text.includes('❌')) return false;
-    return NOISE_PATTERNS.some(p => p.test(text));
-};
-
-const originalStdout = process.stdout.write;
-process.stdout.write = function(chunk, encoding, callback) {
-    if (shouldSuppress(chunk)) {
-        if (typeof callback === 'function') callback();
-        return true;
-    }
-    return originalStdout.call(this, chunk, encoding, callback);
-};
-
-const originalStderr = process.stderr.write;
-process.stderr.write = function(chunk, encoding, callback) {
-    if (shouldSuppress(chunk)) {
-        if (typeof callback === 'function') callback();
-        return true;
-    }
-    return originalStderr.call(this, chunk, encoding, callback);
-};
 
 const isNoise = (msg = '') => NOISE_PATTERNS.some(p => p.test(String(msg)));
 
@@ -223,17 +249,22 @@ export const logger = pino({
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
-// SECTION 3: COMMAND HANDLER — Loader + Executor + Priority Queue + Rate Limit
-// (dari zeone.js lama)
+// SECTION 3: COMMAND HANDLER
 // ═════════════════════════════════════════════════════════════════════════════
 
 export let cmdList = new Map();
 export function setCmdList(newMap) { cmdList = newMap; }
 
-// Rate limiting
 const userRequestTimestamps = new Map();
+let _rateLimitCalls = 0;
 function checkSlidingWindow(userId, maxRequests = 5, windowMs = 10000) {
     const now = Date.now();
+    if (++_rateLimitCalls % 200 === 0) {
+        for (const [uid, ts] of userRequestTimestamps) {
+            const newest = ts[ts.length - 1];
+            if (!newest || now - newest >= windowMs) userRequestTimestamps.delete(uid);
+        }
+    }
     let timestamps = userRequestTimestamps.get(userId) || [];
     timestamps = timestamps.filter(t => now - t < windowMs);
     if (timestamps.length >= maxRequests) {
@@ -244,44 +275,21 @@ function checkSlidingWindow(userId, maxRequests = 5, windowMs = 10000) {
     return { allowed: true };
 }
 
-// Priority Queue
 const PRIORITY = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 let commandQueue = [];
 let concurrentCommands = 0;
 const MAX_CONCURRENT = config.maxConcurrentCommands || 25;
 const COMMAND_TIMEOUT = config.commandTimeout || 100000;
-const pendingCommands = new Map();
 
-export function cancelUserCommands(userId) {
-    const before = commandQueue.length;
-    commandQueue = commandQueue.filter(cmd => cmd.userId !== userId);
-    const cancelled = before - commandQueue.length;
-    if (cancelled > 0) logger.info(`🛑 Dibatalkan ${cancelled} perintah dari ${cleanJid(userId)}`);
-    return cancelled;
-}
-
-// Timeout terpusat – menangani error synchronous
 function runCommandWithTimeout(fn, ctx, args, commandName, userId) {
-    const timeoutKey = `${userId}:${commandName}:${Date.now()}:${Math.random().toString(36).substring(2)}`;
     return new Promise((resolve, reject) => {
         const timeoutId = setTimeout(() => {
-            pendingCommands.delete(timeoutKey);
             reject(new Error(`Command "${commandName}" timeout setelah ${COMMAND_TIMEOUT / 1000}s`));
         }, COMMAND_TIMEOUT);
-        pendingCommands.set(timeoutKey, timeoutId);
-
         Promise.resolve()
             .then(() => fn(ctx, args))
-            .then(() => {
-                clearTimeout(timeoutId);
-                pendingCommands.delete(timeoutKey);
-                resolve();
-            })
-            .catch(err => {
-                clearTimeout(timeoutId);
-                pendingCommands.delete(timeoutKey);
-                reject(err);
-            });
+            .then(() => { clearTimeout(timeoutId); resolve(); })
+            .catch(err => { clearTimeout(timeoutId); reject(err); });
     });
 }
 
@@ -308,15 +316,20 @@ async function processCommandQueue() {
     }
 }
 
-// Metrik
 const metrics = { commandsExecuted: 0, commandsFailed: 0, totalLatency: 0, startTime: Date.now() };
 export function getMetrics() {
     const uptime = Math.round((Date.now() - metrics.startTime) / 1000);
     const avgLatency = metrics.commandsExecuted ? (metrics.totalLatency / metrics.commandsExecuted).toFixed(0) : 0;
-    return { ...metrics, avgLatency: Number(avgLatency), uptime, queueLength: commandQueue.length, concurrentCommands, maxConcurrent: MAX_CONCURRENT };
+    return {
+        ...metrics,
+        avgLatency: Number(avgLatency),
+        uptime,
+        queueLength: commandQueue.length,
+        concurrentCommands,
+        maxConcurrent: MAX_CONCURRENT
+    };
 }
 
-// Load commands
 export async function loadCommands(options = {}) {
     const { silent = false } = options;
     const commands = new Map();
@@ -355,18 +368,22 @@ export async function loadCommands(options = {}) {
                     failedFiles.add(file);
                     continue;
                 }
-                const cmdName = (command.name && typeof command.name === 'string') ? command.name : path.basename(file, ".js");
+                const rawName = (command.name && typeof command.name === 'string') ? command.name : path.basename(file, ".js");
+                const cmdName = rawName.toLowerCase();
                 if (!cmdName) {
                     log("warn", `⚠️ ${file} tidak memiliki nama, skipping`);
                     failedFiles.add(file);
                     continue;
                 }
                 if (commands.has(cmdName)) {
-                    log("warn", `⚠️ Nama command "${cmdName}" duplikat dari file ${file}, menimpa...`);
+                    log("warn", `⚠️ Nama command "${cmdName}" duplikat dari file ${file}, dilewati (yang lebih dulu dimuat menang)`);
+                    failedFiles.add(file);
+                    continue;
                 }
                 commands.set(cmdName, command);
                 if (Array.isArray(command.alias)) {
-                    for (const alias of command.alias) {
+                    for (const rawAlias of command.alias) {
+                        const alias = String(rawAlias).toLowerCase();
                         if (alias === cmdName) continue;
                         if (commands.has(alias)) {
                             log("warn", `⚠️ Alias "${alias}" sudah digunakan, lewati`);
@@ -390,32 +407,47 @@ export async function loadCommands(options = {}) {
     return { commands, logs, loadedFiles, failedFiles };
 }
 
-// Hot reload (debounce sekarang pakai fungsi dari SECTION 1, duplikat lokal dihapus)
 export function watchCommands(onReload) {
-    const watcher = chokidar.watch(COMMANDS_DIR, { ignoreInitial: true, awaitWriteFinish: { stabilityThreshold: 300, pollInterval: 100 } });
+    // Hot-reload memakai import() dengan cache-busting `?t=<timestamp>` yang
+    // meninggalkan instance module lama di V8 ESM cache PERMANEN. Default
+    // nonaktif di production; aktifkan dengan ENABLE_HOT_RELOAD=true bila perlu.
+    if (process.env.NODE_ENV === 'production' && process.env.ENABLE_HOT_RELOAD !== 'true') {
+        logger.info('🔒 Hot-reload dinonaktifkan di NODE_ENV=production (set ENABLE_HOT_RELOAD=true untuk mengaktifkan).');
+        return;
+    }
+    const watcher = chokidar.watch(COMMANDS_DIR, {
+        ignoreInitial: true,
+        awaitWriteFinish: { stabilityThreshold: 300, pollInterval: 100 }
+    });
     const reload = debounce(async (filePath) => {
         logger.info(chalk.blue(`🔍 Detected change: ${path.basename(filePath)}, reloading...`));
         try {
             const { commands } = await loadCommands({ silent: true });
             setCmdList(commands);
             onReload(commands);
-        } catch (err) { logger.error(chalk.red("❌ Hot-reload gagal:"), err?.message || err); }
+        } catch (err) {
+            // T7 FIX: pino tidak interpolasi argumen ekstra tanpa %s — pakai template literal.
+            logger.error(chalk.red(`❌ Hot-reload gagal: ${err?.message || err}`));
+        }
     }, 500);
-    watcher.on("add", reload); watcher.on("change", reload); watcher.on("unlink", reload);
-    watcher.on("error", err => logger.error(chalk.red("❌ File watcher error:"), err?.message || err));
+    watcher.on("add", reload);
+    watcher.on("change", reload);
+    watcher.on("unlink", reload);
+    watcher.on("error", err => logger.error(chalk.red(`❌ File watcher error: ${err?.message || err}`)));
 }
 
-// Error reporting
 export async function sendErrorToOwner(sock, ownerJid, report) {
     if (!sock || !ownerJid || !report) return;
     try {
         const text = `🚨 *ERROR REPORT*\n\n📅 *Waktu:* ${report.timestamp}\n👤 *User:* ${report.userId}\n💬 *Chat Type:* ${report.chatType}${report.fromChat ? `\n📍 *Dari Chat:* ${report.fromChat}` : ''}\n📝 *Command:* ${report.command}\n🔧 *Error Type:* ${report.errorType}\n📄 *Message:* ${report.message}\n\n📚 *Stack:*\n\`\`\`\n${report.stack?.substring(0, 1500) || "No stack"}\n\`\`\``;
         await sock.sendMessage(ownerJid, { text });
         logger.info(chalk.blue("📤 Error report sent to owner"));
-    } catch (err) { logger.error(chalk.red("❌ Gagal mengirim error ke owner:"), err.message); }
+    } catch (err) {
+        // T7 FIX: pino template literal.
+        logger.error(chalk.red(`❌ Gagal mengirim error ke owner: ${err.message}`));
+    }
 }
 
-// Execute command
 export async function executeCommand(sock, m, ctx) {
     const text = extractMessageText(m);
     const prefix = config.prefix;
@@ -430,22 +462,26 @@ export async function executeCommand(sock, m, ctx) {
     const args = rawArgs.map(a => sanitizeText(a, 512));
     const userId = ctx.isGroup ? ctx.sender : ctx.id;
     logger.info(chalk.cyan(`[COMMAND] ${prefix}${cmdName} | ${ctx.chatType} | ${cleanJid(userId)}`));
-
-    const rateLimit = checkSlidingWindow(userId);
-    if (!rateLimit.allowed) {
-        logger.warn(chalk.yellow(`⚠️ Rate limit: ${cmdName} for ${cleanJid(userId)}`));
-        try { await ctx.reply(`⏳ Terlalu cepat. Coba lagi dalam ${Math.ceil(rateLimit.retryAfter / 1000)} detik.`); } catch {}
-        return;
-    }
     const command = cmdList.get(cmdName);
     if (!command) {
         logger.error(chalk.red(`❌ Command "${cmdName}" ada di Map tapi nilainya undefined/null`));
         return;
     }
 
-    // ─── ROLE GATE (owner / user / npc) — otorisasi di config.js ───
-    // npc hanya bisa command publik (kategori main); user terdaftar + owner lebih luas.
     const role = getRole(ctx);
+
+    // T6 FIX: rate limit SEBELUM cek role. Versi lama membalas penolakan role
+    // lebih dulu, jadi NPC bisa spam !getreports dan bot balas tiap kali
+    // (risiko nomor bot dibanned WA).
+    if (role !== ROLE_OWNER) {
+        const rateLimit = checkSlidingWindow(userId, config.rateLimitMaxRequests, config.rateLimitWindowMs);
+        if (!rateLimit.allowed) {
+            logger.warn(chalk.yellow(`⚠️ Rate limit: ${cmdName} for ${cleanJid(userId)}`));
+            try { await ctx.reply(`⏳ Terlalu cepat. Coba lagi dalam ${Math.ceil(rateLimit.retryAfter / 1000)} detik.`); } catch {}
+            return;
+        }
+    }
+
     if (!canRun(command, role)) {
         logger.warn(chalk.yellow(`⛔ Role "${role}" ditolak: ${prefix}${cmdName} (${cleanJid(userId)})`));
         const hint = role === 'npc' ? `\n💡 Ketik ${prefix}daftar untuk mendaftar sebagai user.` : '';
@@ -462,17 +498,34 @@ export async function executeCommand(sock, m, ctx) {
             else if (ctx.isGroup && ctx.isAdmin) priority = PRIORITY.MEDIUM;
             enqueueCommand(resolve, reject, userId, cmdName, command.run, ctx, args, priority);
         }).then(() => {
+            const latency = Date.now() - start;
             metrics.commandsExecuted++;
-            metrics.totalLatency += Date.now() - start;
+            metrics.totalLatency += latency;
+            import("./message.js")
+                .then(({ reportCommand }) => reportCommand({
+                    command: cmdName,
+                    userId: cleanJid(userId),
+                    chatType: ctx.chatType,
+                    latency
+                }).catch(() => {}))
+                .catch(() => {});
         }).catch(err => handleCommandError(sock, ctx, cmdName, args, err, userId));
     }
 
     concurrentCommands++;
     try {
         await runCommandWithTimeout(command.run, ctx, args, cmdName, userId);
+        const latency = Date.now() - start;
         metrics.commandsExecuted++;
-        metrics.totalLatency += Date.now() - start;
-        import("./message.js").then(({ reportCommand }) => reportCommand({ command: cmdName, userId: cleanJid(userId), chatType: ctx.chatType, latency: Date.now() - start }).catch(() => {})).catch(() => {});
+        metrics.totalLatency += latency;
+        import("./message.js")
+            .then(({ reportCommand }) => reportCommand({
+                command: cmdName,
+                userId: cleanJid(userId),
+                chatType: ctx.chatType,
+                latency
+            }).catch(() => {}))
+            .catch(() => {});
     } catch (err) {
         await handleCommandError(sock, ctx, cmdName, args, err, userId);
     } finally {
@@ -481,11 +534,29 @@ export async function executeCommand(sock, m, ctx) {
     }
 }
 
+// S5 FIX: throttle notifikasi owner. Error berulang (command rusak, atau
+// sengaja dipicu user) jangan sampai membanjiri DM owner tiap detik.
+const ownerNotifyThrottle = new Map();
+function shouldNotifyOwner(key, windowMs = 5 * 60 * 1000) {
+    const now = Date.now();
+    const last = ownerNotifyThrottle.get(key);
+    if (last && now - last < windowMs) return false;
+    ownerNotifyThrottle.set(key, now);
+    if (ownerNotifyThrottle.size > 500) {
+        for (const [k, ts] of ownerNotifyThrottle) {
+            if (now - ts > windowMs) ownerNotifyThrottle.delete(k);
+        }
+    }
+    return true;
+}
+
 async function handleCommandError(sock, ctx, cmdName, args, err, userId) {
     metrics.commandsFailed++;
-    const msgErr = String(err?.message || "");
+    // R6 FIX: err bisa null/undefined — versi lama langsung TypeError.
+    const safeErr = err ?? new Error('Unknown error');
+    const msgErr = String(safeErr.message || "");
     if (/bad mac|prekey/i.test(msgErr)) return;
-    const isTimeout = msgErr.includes("timeout");
+    const isTimeout = /timeout setelah \d+s/.test(msgErr);
     const report = {
         timestamp: new Date().toISOString(),
         userId: cleanJid(userId),
@@ -493,28 +564,22 @@ async function handleCommandError(sock, ctx, cmdName, args, err, userId) {
         fromChat: ctx.id,
         command: cmdName,
         args: args.join(" ").substring(0, 200),
-        errorType: err.name || "Error",
-        message: isTimeout ? `${err.message} (timeout ${COMMAND_TIMEOUT / 1000} detik)` : err.message,
-        stack: err.stack
+        errorType: safeErr.name || "Error",
+        message: isTimeout ? `${safeErr.message} (timeout ${COMMAND_TIMEOUT / 1000} detik)` : safeErr.message,
+        stack: safeErr.stack
     };
-    logger.error(chalk.red(`⚠️ Command Error [${cmdName}]: ${err.stack || err.message}`));
-    import("./message.js").then(({ reportError }) => reportError(report).catch(() => {})).catch(() => {});
+    // T7 FIX: pino tidak interpolasi argumen ekstra tanpa %s — pakai template.
+    logger.error(chalk.red(`⚠️ Command Error [${cmdName}]: ${safeErr.stack || safeErr.message}`));
+    import("./message.js")
+        .then(({ reportError }) => reportError(report).catch(() => {}))
+        .catch(() => {});
 
-    // Semua error HANYA dikirim ke nomor owner (terdaftar di .env) — tidak
-    // ditampilkan di chat private dengan orang lain maupun di chat grup.
     if (!config.ownerNumber) return;
+    const throttleKey = `${cmdName}|${safeErr.name || 'Error'}`;
+    if (!shouldNotifyOwner(throttleKey)) return;
     const ownerJid = config.ownerNumber.includes("@") ? config.ownerNumber : `${config.ownerNumber}@s.whatsapp.net`;
     await sendErrorToOwner(sock, ownerJid, report);
 }
-
-// Status command
-export const statusbot = {
-    name: "statusbot", alias: ["botstatus"], description: "Tampilkan metrik internal bot",
-    run: async ctx => {
-        const m = getMetrics();
-        await ctx.reply(`📊 *Bot Metrics*\n\n✅ Perintah sukses : ${m.commandsExecuted}\n❌ Gagal           : ${m.commandsFailed}\n⏱️ Latensi rata2  : ${m.avgLatency}ms\n📦 Antrian         : ${m.queueLength}\n🔄 Berjalan        : ${m.concurrentCommands}/${m.maxConcurrent}\n🕒 Uptime          : ${Math.floor(m.uptime / 3600)}h ${Math.floor((m.uptime % 3600) / 60)}m`);
-    }
-};
 
 export function getUniqueCommandCount(map) {
     const unique = new Set();
@@ -522,5 +587,4 @@ export function getUniqueCommandCount(map) {
     return unique.size;
 }
 
-// export untuk unit test
 export { checkSlidingWindow, runCommandWithTimeout };
